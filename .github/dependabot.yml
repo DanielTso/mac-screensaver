@@ -1,0 +1,8 @@
+# Keeps dependencies and CI actions up to date with weekly pull requests.
+# https://docs.github.com/code-security/dependabot/working-with-dependabot/dependabot-options-reference
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

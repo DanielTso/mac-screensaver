@@ -1,0 +1,165 @@
+# Builds, tests and releases the Drift screensaver.
+#
+# - core-tests: DriftCore unit tests on Linux (same container as local dev).
+# - macos:      unit tests + universal Drift.saver build, smoke test, artifact.
+# - release:    on v* tags, publishes the macOS artifact as a GitHub Release.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cancel a tag build half-way through a release.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  core-tests:
+    name: Core tests (Linux)
+    runs-on: ubuntu-latest
+    container: swift:6.0
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: swift test
+        run: swift test
+
+  macos:
+    name: Build Drift.saver (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: swift test
+        run: swift test
+
+      - name: Compute version
+        id: version
+        shell: bash
+        run: |
+          short_sha="${GITHUB_SHA::7}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            label="${GITHUB_REF_NAME#v}"
+            # CFBundleShortVersionString must be up to three dot-separated
+            # integers, so drop any pre-release/build suffix (1.2.0-beta.1 -> 1.2.0).
+            version="${label%%[-+]*}"
+          else
+            # Keep the plist valid on untagged builds; the sha goes in the label.
+            version="0.1.0"
+            label="0.1.0-dev+${short_sha}"
+          fi
+          if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo "::error::Tag '$GITHUB_REF_NAME' does not yield a valid version (got '$version')"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+          echo "Bundle version: $version  (build label: $label)"
+
+      - name: Build universal Drift.saver
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: scripts/build.sh
+
+      - name: Verify code signature
+        run: codesign --verify --deep --strict --verbose=2 build/Drift.saver
+
+      - name: Verify architectures
+        shell: bash
+        run: |
+          archs="$(lipo -archs build/Drift.saver/Contents/MacOS/Drift)"
+          echo "Architectures: $archs"
+          [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]] || {
+            echo "::error::Expected a universal (arm64 + x86_64) binary, got: $archs"
+            exit 1
+          }
+
+      - name: Smoke test
+        run: scripts/smoke-test.sh
+
+      - name: Stage distribution
+        shell: bash
+        env:
+          LABEL: ${{ steps.version.outputs.label }}
+        run: |
+          mkdir -p dist
+          cp build/Drift.saver.zip scripts/install.sh scripts/uninstall.sh dist/
+          cat > dist/INSTALL.txt <<EOF
+          Drift ${LABEL} - macOS screensaver
+          https://github.com/${GITHUB_REPOSITORY}
+
+          Install
+            1. Unzip Drift.saver.zip (double-click it in Finder).
+            2. Either run:  bash install.sh
+               or double-click Drift.saver and choose to install it.
+            3. Pick "Drift" in System Settings > Screen Saver
+               (macOS 26 Tahoe: System Settings > Wallpaper > Screen Saver).
+
+          If macOS says Drift "can't be opened" or is from an unidentified
+          developer, it is because the bundle is ad-hoc signed, not notarized.
+          Either run in Terminal:
+            xattr -dr com.apple.quarantine ~/Library/Screen\ Savers/Drift.saver
+          or allow it under System Settings > Privacy & Security > Open Anyway.
+
+          Old version still showing?  killall legacyScreenSaver  (or log out).
+
+          Uninstall:  bash uninstall.sh
+          EOF
+          ls -l dist
+          cat dist/INSTALL.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Drift-saver
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: macos
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Drift-saver
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          prerelease=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Drift $GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag \
+            "${prerelease[@]}" \
+            dist/Drift.saver.zip \
+            dist/install.sh \
+            dist/uninstall.sh \
+            dist/INSTALL.txt

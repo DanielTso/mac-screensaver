@@ -1,0 +1,18 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
+.idea/
+.vscode/
+*.swp
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Build output
+.build/
+build/
+*.saver
+*.saver.zip
